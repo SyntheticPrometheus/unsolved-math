@@ -19,7 +19,7 @@ Environment:
   PI_MATH_ROOT       repo root (default: parent of this script's directory)
   PI_MATH_THRESHOLD  ranking gate (default 0.75; it is a ranking gate, not a calibrated p)
 """
-import argparse, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 ROOT = os.environ.get("PI_MATH_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUEUE = os.path.join(ROOT, "problems", "queue.jsonl")
@@ -27,6 +27,18 @@ ATTEMPTS = os.path.join(ROOT, "attempts", "attempts.jsonl")
 CACHE = os.path.join(ROOT, "cache")
 LAYA = os.environ.get("LAYA") or os.path.expanduser("~/.pi/agent/bin/layaq")
 THRESHOLD = float(os.environ.get("PI_MATH_THRESHOLD", "0.75"))
+# Append-only score cache: machine-local (it keys on this host's layaq mtime), so it lives outside
+# the published tree and `sync.sh` never stages it.
+CACHE_DIR = os.environ.get("PI_MATH_CACHE") or os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "pi-math")
+SCORES = os.path.join(CACHE_DIR, "scores.jsonl")
+# One Laya forward pass costs ~8-9 s per paper on this host (Ivy Bridge, contended CPU): 10
+# papers is ~90 s. A single 600 s subprocess timeout for a whole row therefore died on any load
+# spike and took the whole cycle with it (2026-11-27, task #529). Score in small chunks, and a
+# chunk that times out leaves its items unscored instead of aborting the run.
+CHUNK = max(1, int(os.environ.get("PI_MATH_CHUNK", "4")))
+CHUNK_TIMEOUT = float(os.environ.get("PI_MATH_LAYA_TIMEOUT", "300"))
+BUDGET = float(os.environ.get("PI_MATH_BUDGET", "1500"))
 
 
 def rows(path=QUEUE):
@@ -96,37 +108,108 @@ def fetch(row, offline=False):
     return {"items": items}
 
 
-def laya(pairs):
-    """pairs: [(row, item)] -> list of P(true). One warm local batch, no generation."""
-    reqs = []
-    for row, it in pairs:
-        state = ("Conjecture: %s\n\nPaper title: %s\nAbstract: %s"
-                 % (row["statement"], it["title"], it["abstract"][:900]))
-        reqs.append({"state": state, "questions": {"resolves": {
-            "type": "noul",
-            "instructions": "Does this paper claim to prove or disprove this exact conjecture?",
-            "labels": {"false": "no", "true": "yes"}}}})
-    if not reqs:
+def _req(row, it):
+    state = ("Conjecture: %s\n\nPaper title: %s\nAbstract: %s"
+             % (row["statement"], it["title"], it["abstract"][:900]))
+    return {"state": state, "questions": {"resolves": {
+        "type": "noul",
+        "instructions": "Does this paper claim to prove or disprove this exact conjecture?",
+        "labels": {"false": "no", "true": "yes"}}}}
+
+
+def _score_key(row, it):
+    """A score is only reusable for the same text *and* the same checkpoint on disk."""
+    try:
+        st = os.stat(LAYA)
+        model = "%d:%d" % (st.st_size, int(st.st_mtime))
+    except OSError:
+        model = "missing"
+    h = hashlib.sha256((row["statement"] + "\x00" + (it.get("doi") or "") + "\x00"
+                        + it["title"] + "\x00" + it["abstract"][:900]).encode()).hexdigest()[:16]
+    return "%s:%s:%s" % (row["id"], model, h), model
+
+
+def _load_scores():
+    """Append-only cache: rerunning the same queue must not repay ~9 s per paper."""
+    out = {}
+    if not os.path.exists(SCORES):
+        return out
+    for line in open(SCORES):
+        try:
+            e = json.loads(line)
+            out[e["key"]] = e["p"]
+        except Exception:
+            continue
+    return out
+
+
+def _laya_chunk(reqs):
+    """One layaq batch. Returns floats, or None per item that could not be scored."""
+    fd, path = tempfile.mkstemp(prefix="pi-math-laya-", suffix=".jsonl")
+    try:
+        with os.fdopen(fd, "w") as f:
+            for r in reqs:
+                f.write(json.dumps(r) + "\n")
+        try:
+            p = subprocess.run([LAYA, "--batch", path, "--json"],
+                               capture_output=True, text=True, timeout=CHUNK_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            print("pi-math: layaq timed out after %ds on %d paper(s) — unscored, cycle continues"
+                  % (CHUNK_TIMEOUT, len(reqs)), file=sys.stderr, flush=True)
+            return [None] * len(reqs)
+        if p.returncode != 0:
+            print("pi-math: layaq exit %d on %d paper(s): %s"
+                  % (p.returncode, len(reqs), (p.stderr or "").strip()[:200]),
+                  file=sys.stderr, flush=True)
+            return [None] * len(reqs)
+        vals, s, i, dec = [], p.stdout, 0, json.JSONDecoder()
+        while i < len(s):
+            while i < len(s) and s[i].isspace():
+                i += 1
+            if i >= len(s):
+                break
+            d, i = dec.raw_decode(s, i)
+            vals.append(float(d.get("answers", {}).get("resolves", {}).get("noul", 0.0)))
+        if len(vals) != len(reqs):
+            print("pi-math: layaq returned %d/%d answers — unscored" % (len(vals), len(reqs)),
+                  file=sys.stderr, flush=True)
+            return [None] * len(reqs)
+        return vals
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def laya(pairs, deadline=None):
+    """pairs: [(row, item)] -> list of P(true) or None. Local, no tokens, cached, chunked."""
+    if not pairs:
         return []
-    with open("/tmp/pi-math-laya.jsonl", "w") as f:
-        for r in reqs:
-            f.write(json.dumps(r) + "\n")
-    p = subprocess.run([LAYA, "--batch", "/tmp/pi-math-laya.jsonl", "--json"],
-                       capture_output=True, text=True, timeout=600)
-    if p.returncode != 0:
-        raise SystemExit("pi-math: layaq failed: " + p.stderr.strip()[:300])
-    vals, s, i = [], p.stdout, 0
-    dec = json.JSONDecoder()
-    while i < len(s):
-        while i < len(s) and s[i].isspace():
-            i += 1
-        if i >= len(s):
+    known = _load_scores()
+    out, todo = [None] * len(pairs), []
+    for n, (row, it) in enumerate(pairs):
+        key, model = _score_key(row, it)
+        if key in known:
+            out[n] = known[key]
+        else:
+            todo.append((n, key, model, row, it))
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    for start in range(0, len(todo), CHUNK):
+        batch = todo[start:start + CHUNK]
+        if deadline is not None and time.time() > deadline:
+            print("pi-math: budget spent — %d paper(s) left unscored this run"
+                  % (len(todo) - start), file=sys.stderr, flush=True)
             break
-        d, i = dec.raw_decode(s, i)
-        vals.append(float(d.get("answers", {}).get("resolves", {}).get("noul", 0.0)))
-    if len(vals) != len(pairs):
-        raise SystemExit("pi-math: layaq returned %d/%d answers" % (len(vals), len(pairs)))
-    return vals
+        vals = _laya_chunk([_req(row, it) for _, _, _, row, it in batch])
+        with open(SCORES, "a") as f:
+            for (n, key, model, _row, _it), p in zip(batch, vals):
+                if p is None:
+                    continue
+                out[n] = p
+                f.write(json.dumps({"key": key, "p": p, "model": model,
+                                    "ts": int(time.time())}) + "\n")
+    return out
 
 
 NEG = re.compile(r"(we do not prove|does not prove|remains? (?:open|unresolved)|no proof|without proving|partial (?:results|progress))", re.I)
@@ -140,12 +223,16 @@ def on_topic(row, it):
     return any(k in text for k in keys)
 
 
-def triage(row, items):
+def triage(row, items, deadline=None):
     items = [it for it in items if on_topic(row, it)]
     scored = []
-    for it, p in zip(items, laya([(row, it) for it in items])):
+    for it, p in zip(items, laya([(row, it) for it in items], deadline)):
         # a negated mention is the Laya failure mode seen in self-test: cap it deterministically
         neg = bool(NEG.search(it["abstract"]))
+        if p is None:
+            # unscored is not "no": say so in the log rather than inventing a verdict
+            scored.append(dict(it, p=None, verdict="unscored"))
+            continue
         v = "candidate" if (p >= THRESHOLD and not neg) else "no"
         scored.append(dict(it, p=round(p, 4), verdict=v))
     return scored
@@ -160,7 +247,8 @@ def cmd_triage(a):
     else:
         items = fetch(row, a.offline)["items"]
     for s in triage(row, items):
-        print("%.3f %-9s %s (%s) %s" % (s["p"], s["verdict"], s["title"][:90], s["year"], s["doi"] or ""))
+        p = "  ?  " if s["p"] is None else "%.3f" % s["p"]
+        print("%s %-9s %s (%s) %s" % (p, s["verdict"], s["title"][:90], s["year"], s["doi"] or ""))
 
 
 def cmd_scan(a):
@@ -180,8 +268,14 @@ def cmd_cycle(a):
     if not control:
         raise SystemExit("pi-math: queue needs one status=control row (known-resolved) as the guard")
     found = {}
+    triaged = {}
     failed = []
+    deferred = []
+    deadline = time.time() + a.budget
     for r in control + todo:
+        if time.time() > deadline:
+            deferred.append(r["id"])
+            continue
         try:
             items = fetch(r, a.offline)["items"]
         except SystemExit as e:
@@ -193,23 +287,41 @@ def cmd_cycle(a):
         if not items:
             print("no works:", r["id"], flush=True)
             continue
-        s = triage(r, items)
+        s = triage(r, items, deadline)
+        triaged[r["id"]] = s
         found[r["id"]] = [x for x in s if x["verdict"] == "candidate"]
         with open(ATTEMPTS, "a") as f:
             for x in s:
                 f.write(json.dumps({"ts": int(time.time()), "queue": r["id"], "status": r.get("status"),
                                     "title": x["title"], "year": x["year"], "doi": x["doi"],
                                     "p": x["p"], "verdict": x["verdict"]}) + "\n")
-        print("%-16s %-7s %d candidate(s) of %d" % (r["id"], r.get("status"), len(found[r["id"]]), len(s)), flush=True)
+        print("%-16s %-7s %d candidate(s) of %d (%d unscored)"
+              % (r["id"], r.get("status"), len(found[r["id"]]), len(s),
+                 sum(1 for x in s if x["verdict"] == "unscored")), flush=True)
         for x in found[r["id"]]:
             print("    %.3f %s (%s) %s" % (x["p"], x["title"][:80], x["year"], x["doi"] or ""))
-    ok = any(found.get(r["id"]) for r in control)
-    if not ok:
+    ctl = [x for r in control for x in triaged.get(r["id"], [])]
+    unscored = [x for x in ctl if x["verdict"] == "unscored"]
+    scored = [x for x in ctl if x["verdict"] != "unscored"]
+    if unscored:
+        print("control: %d/%d item(s) unscored (Laya timeout or failure)" % (len(unscored), len(ctl)))
+    if not scored:
+        if unscored:
+            print("GUARD UNSCORED: Laya answered no control item — the classifier, not retrieval, is down")
+            return 1
+        if any(r["id"] in failed for r in control):
+            print("GUARD FAILED: control row could not be retrieved — the guard never ran")
+            return 1
+        print("GUARD NOT RUN: control row deferred by the budget — nothing was verified this run")
+        return 0
+    if not any(x["verdict"] == "candidate" for x in scored):
         print("GUARD FAILED: control problem produced no candidate — retrieval or Laya is broken")
         return 1
     print("control OK; candidates need human/formal verification before anyone says 'solved'")
     if failed:
         print("skipped (rate-limited, retry next cycle): %s" % ", ".join(failed))
+    if deferred:
+        print("deferred (budget %.0fs spent, next cycle): %s" % (a.budget, ", ".join(deferred)))
     return 0
 
 
@@ -222,7 +334,8 @@ def cmd_self_test(a):
     s = triage(row, items)
     bad = 0
     for x in s:
-        print("%.3f %-9s %s" % (x["p"], x["verdict"], x["title"][:70]))
+        p = "  ?  " if x["p"] is None else "%.3f" % x["p"]
+        print("%s %-9s %s" % (p, x["verdict"], x["title"][:70]))
         if x["verdict"] != x.get("expect", "no"):
             bad += 1
     if bad:
@@ -255,7 +368,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("cycle"); c.add_argument("--max", type=int, default=2)
-    c.add_argument("--offline", action="store_true"); c.set_defaults(fn=cmd_cycle)
+    c.add_argument("--offline", action="store_true")
+    # the agenda row wraps this in `timeout 1800`: a step that can swallow the caller is what lost
+    # the whole slot, so the cycle stops itself well inside that wall.
+    c.add_argument("--budget", type=float, default=BUDGET); c.set_defaults(fn=cmd_cycle)
     s = sub.add_parser("scan"); s.add_argument("id"); s.add_argument("--offline", action="store_true")
     s.set_defaults(fn=cmd_scan)
     t = sub.add_parser("triage"); t.add_argument("id"); t.add_argument("--fixture")
